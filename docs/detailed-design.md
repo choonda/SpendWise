@@ -1,0 +1,105 @@
+# Detailed Design: SpendWise
+
+## 1. Introduction
+This document provides a detailed architectural and modular design for `SpendWise`, a personal finance and social expense tracking application. The system follows a layered architecture (UI, Business Logic, Data) to ensure modularity, testability, and scalability.
+
+## 2. Architectural Overview
+*   **Frontend**: Flutter (Dart) using **Riverpod** for state management.
+*   **Backend**: Supabase (PostgreSQL, Auth, Edge Functions, Real-time).
+    *   **Auth**: Supabase Auth with **Social Login (Google/Apple)** as a priority.
+*   **Local Storage**: **`sqflite`** (or `drift`) for relational offline persistence and sync queuing. `hive` may be used for simple key-value caching (e.g., settings, exchange rates).
+*   **Financial Precision**: All monetary calculations will use the `decimal` package in Dart to avoid floating-point errors.
+
+---
+
+## 3. Modular Breakdown
+
+### 3.1 Account & Asset Management Module
+Responsible for managing various account types (Bank, E-Wallet, Trading) and Fixed Deposits.
+
+*   **Components**:
+    *   `AccountRepository`: Handles CRUD operations for `Account` and `FixedDeposit` tables via Supabase/Local DB.
+    *   `AssetOverviewProvider`: Aggregates balances from all accounts, applying real-time exchange rates to convert everything to the **strict base currency (MYR)**.
+    *   `FDMaturityService`: A background task (Supabase Edge Function + `pg_cron`) that monitors FD expiry dates and triggers push notifications.
+*   **Independence**: Operates independently of transactions; acts as the data source for the Ledger.
+*   **Testing**: Unit tests for balance aggregation logic; Mock repository tests for CRUD operations.
+
+### 3.2 Core Ledger & Search Module
+Handles daily transaction logging, categorization, and historical data retrieval.
+
+*   **Components**:
+    *   `TransactionRepository`: Manages `Transaction` table entries with offline queuing support.
+    *   `CalendarProvider`: Transforms transaction lists into a date-mapped structure for the Smart Calendar View.
+    *   `SearchService`: Implements client-side filtering and debounced search queries.
+*   **Independence**: Depends on the Account module only for `accountId` references.
+*   **Testing**: Logic tests for filtering and calendar mapping; Widget tests for the quick-log form.
+
+### 3.3 Multi-Currency & Automation Module
+Automates currency conversion and handles periodic asset snapshots for growth tracking.
+
+*   **Components**:
+    *   `CurrencyService`: Fetches daily rates from Frankfurter API and caches them in the `ExchangeRate` table. **Base currency is fixed to MYR**.
+    *   `SnapshotManager`: Manages **weekly** `AssetSnapshot` records. 
+        - **Reminder Logic**: It triggers a **local push notification every Sunday**. 
+        - **Backfill Mechanism**: If a snapshot is missing for the current week, the app displays a lightweight UI banner/prompt on launch to allow "backfilling" the missed data, preventing gaps in the growth curve.
+    *   `RecurringEngine`: (Optional/Future) Logic to periodically insert transactions based on user-defined intervals.
+*   **Independence**: Provides conversion utilities to all other modules.
+*   **Testing**: Unit tests for conversion logic with mocked rates; Integration tests for weekly snapshot triggers.
+
+### 3.4 Social Debt Tracker (Split-Bill) Module
+Manages group expenses and automates the settlement ledger.
+
+*   **Components**:
+    *   `DebtRepository`: Manages `BillSplit` and `Debtor` tables.
+    *   `SettlementService`: Orchestrates the "Mark as Paid" workflow. 
+        - **Note**: Social settlements via RPC **require an active network connection**.
+        - **Optimization**: The `settle_debt` RPC should return the updated `Account` balance and the newly created `Transaction` object. This allows the Flutter app to update the local state immediately for a "zero-latency" feel, while Supabase Real-time acts as the fallback for multi-device sync.
+*   **Independence**: Communicates with the Ledger module only through the `SettlementService` trigger.
+*   **Testing**: Integration tests for the settlement RPC; Unit tests for split-bill calculation.
+
+### 3.5 Native Integration & UI Module
+Handles Home Screen Widgets and App Shortcuts.
+
+*   **Components**:
+    *   `WidgetSyncService`: Uses `home_widget` to push data updates (e.g., current budget progress) to native platform storages.
+    *   `QuickActionHandler`: Routes app launches from shortcuts directly to the transaction log screen.
+*   **Independence**: UI-focused; interacts with providers from other modules to get display data.
+*   **Testing**: Platform-specific integration tests for widget updates.
+
+---
+
+## 4. Technical Strategies & Safety
+
+### 4.1 Data Consistency & Offline Support
+*   **Offline First**: Standard expense/income transactions are queued locally if the network is unavailable.
+*   **Client-Side UUIDs**: All tables use **UUID v4 primary keys** generated by the Flutter app at the time of creation. This ensures that records created offline maintain the same identity when synced to Supabase, preserving foreign key integrity.
+*   **Atomic Settlements**: Social debt settlements remain atomic via PostgreSQL RPCs, but require connectivity to ensure the Ledger and Account balances stay in sync with the Debtor status.
+
+### 4.2 Financial Precision
+*   **Dart Side**: Use `Decimal.parse(string)` from the `decimal` package for all calculations.
+*   **Database Side**: Use `NUMERIC(20, 4)` for all currency fields in PostgreSQL.
+
+### 4.3 Exchange Rate Caching
+*   The app will check for a local cache of exchange rates on startup.
+*   If the cache is older than 24 hours, it triggers a background refresh.
+*   If offline, the app uses the last known rates and displays a "Using offline rates" warning.
+
+---
+
+## 5. Sequence Diagram: Social Debt Settlement
+1. **User** taps "Mark as Paid" on a Debtor (Online only).
+2. **App** calls Supabase RPC `settle_debt(debtor_id)`.
+3. **Database (Atomic Transaction)**:
+    - Update `Debtor.isPaid = true`.
+    - Insert `Transaction` (type: INCOME, category: Repayment).
+    - Update `Account.balance` for the designated E-Wallet.
+4. **App** receives success, UI refreshes via Real-time listener.
+
+---
+
+## 6. Finalized Requirements (Clarified)
+1. **Default Currency**: Strictly **MYR**.
+2. **Snapshot Frequency**: **Weekly** (Manual entry prompted by notification).
+3. **Authentication**: **Social Login (Google/Apple)** prioritized via Supabase.
+4. **Local Storage**: **sqflite** for relational integrity and offline sync.
+5. **ID Strategy**: **Client-side UUID v4** for all records.
